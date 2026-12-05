@@ -18,12 +18,15 @@ const PORT = process.env.PORT || 3000;
 // Middleware
 app.use(cors());
 app.use(express.json({ limit: '50mb' }));
-app.use(express.static('.'));
+// NOTE: no express.static('.') — it exposed .env and source files publicly. index.html is served by the '/' route.
+
+// Running directly (`node server.js`) vs. imported (Vercel serverless / tests)
+const IS_MAIN = require.main === module;
 
 // Validate required environment variables
 if (!process.env.GEMINI_API_KEY) {
     console.error('❌ GEMINI_API_KEY is required but not found in environment variables');
-    if (process.env.NODE_ENV !== 'test') process.exit(1);
+    if (IS_MAIN && process.env.NODE_ENV !== 'test') process.exit(1);
 }
 
 // Constants for MDCAT 2025 Official Syllabus - EXACT TOPICS FROM PM&DC CURRICULUM
@@ -122,8 +125,9 @@ const MDCAT_SYLLABUS = {
 
 const UNIVERSITIES = ['UHS', 'KMU', 'DUHS', 'BUMHS', 'NUMS'];
 
-// Updated Gemini API URL for 2.5-flash model
-const GEMINI_URL = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent';
+// Gemini model (gemini-2.5-flash was retired for new keys). Override with GEMINI_MODEL env var if needed.
+const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash';
+const GEMINI_URL = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`;
 
 // -------------------- Utility Functions (Define First) --------------------
 
@@ -346,7 +350,8 @@ TOPIC FOCUS INSTRUCTIONS:
 
   } else if (testFormat === 'subject-test' && selectedSubject) {
     // FIXED: Subject-specific generation  
-    const subjectInfo = MDCAT_SYLLABUS[selectedSubject.toLowerCase()];
+    const subjectKey = selectedSubject.toLowerCase() === 'logical reasoning' ? 'logical' : selectedSubject.toLowerCase();
+    const subjectInfo = MDCAT_SYLLABUS[subjectKey];
     if (!subjectInfo) {
       throw new Error(`Invalid subject: ${selectedSubject}`);
     }
@@ -450,7 +455,7 @@ async function callGeminiAPI(prompt) {
       throw new Error('GEMINI_API_KEY is required but not configured');
     }
 
-    console.log('🤖 Calling Gemini 2.5-flash API...');
+    console.log(`🤖 Calling Gemini (${GEMINI_MODEL}) API...`);
     
     const requestBody = {
       contents: [{ parts: [{ text: prompt }] }],
@@ -822,10 +827,18 @@ app.post('/api/generate-questions', async (req, res) => {
         });
       }
       
+      if (generationError.message.includes('Gemini API error')) {
+        // Surface the real Gemini reason (invalid/leaked key, quota, etc.) instead of hiding it
+        return res.status(502).json({
+          success: false,
+          error: generationError.message
+        });
+      }
+
       if (generationError.message.includes('API')) {
-        return res.status(503).json({ 
-          success: false, 
-          error: 'AI service temporarily unavailable. Please try again in a few minutes.' 
+        return res.status(503).json({
+          success: false,
+          error: 'AI service temporarily unavailable. Please try again in a few minutes.'
         });
       }
       
@@ -949,9 +962,10 @@ app.use((err, req, res, next) => {
   });
 });
 
-// Start server
+// Start server only when run directly (local / node server.js).
+// On Vercel the module is imported and the exported app is used as the request handler.
 let server;
-if (process.env.NODE_ENV !== 'test') {
+if (IS_MAIN && process.env.NODE_ENV !== 'test') {
   server = app.listen(PORT, () => {
     console.log(`✅ MDCAT Past Paper Generator Server v3.1.0`);
     console.log(`🌐 Running on: http://localhost:${PORT}`);
@@ -962,41 +976,42 @@ if (process.env.NODE_ENV !== 'test') {
     console.log(`🎯 Ready to generate questions!`);
     console.log(`🔧 Fixed: Topic-wise and Subject-wise generation!`);
   });
-} else {
-  server = app.listen(0, () => {
-    console.log('🧪 Test server started on random port');
+}
+
+// Process-level handlers only for a long-running local server (never inside a serverless function)
+if (server) {
+  const gracefulShutdown = (signal) => {
+    console.log(`🛑 ${signal} received, shutting down gracefully...`);
+    server.close(() => {
+      console.log('✅ Server closed successfully');
+      process.exit(0);
+    });
+
+    // Force close after 10 seconds
+    setTimeout(() => {
+      console.log('❌ Forced shutdown due to timeout');
+      process.exit(1);
+    }, 10000);
+  };
+
+  process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+  process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+
+  process.on('uncaughtException', (err) => {
+    console.error('❌ Uncaught Exception:', err);
+    process.exit(1);
+  });
+
+  process.on('unhandledRejection', (reason, promise) => {
+    console.error('❌ Unhandled Rejection at:', promise, 'reason:', reason);
+    process.exit(1);
   });
 }
 
-// Graceful shutdown handlers
-const gracefulShutdown = (signal) => {
-  console.log(`🛑 ${signal} received, shutting down gracefully...`);
-  server.close(() => {
-    console.log('✅ Server closed successfully');
-    process.exit(0);
-  });
-  
-  // Force close after 10 seconds
-  setTimeout(() => {
-    console.log('❌ Forced shutdown due to timeout');
-    process.exit(1);
-  }, 10000);
-};
-
-process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
-process.on('SIGINT', () => gracefulShutdown('SIGINT'));
-
-// Handle uncaught exceptions
-process.on('uncaughtException', (err) => {
-  console.error('❌ Uncaught Exception:', err);
-  process.exit(1);
-});
-
-process.on('unhandledRejection', (reason, promise) => {
-  console.error('❌ Unhandled Rejection at:', promise, 'reason:', reason);
-  process.exit(1);
-});
-
-// Export for testing
+// Export the Express app itself (a request handler) so Vercel can invoke it.
+// Extra properties keep `require('./server').app` style imports working for tests.
+app.app = app;
 app.server = server;
-module.exports = { app, server, MDCAT_SYLLABUS, UNIVERSITIES };
+app.MDCAT_SYLLABUS = MDCAT_SYLLABUS;
+app.UNIVERSITIES = UNIVERSITIES;
+module.exports = app;
